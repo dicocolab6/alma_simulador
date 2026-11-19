@@ -13,9 +13,11 @@ const machineHeaders = {'Content-Type':'application/json','x-machine-id':config.
 let remoteBalance = null;
 let serverOnline = false;
 let syncing = false;
+let lastSyncError = null;
 
 async function remote(path, init={}) {
-  const response = await fetch(`${config.ALMA_WEB_URL}${path}`, {...init, headers:{...machineHeaders,...init.headers}, signal:AbortSignal.timeout(8000)});
+  const baseUrl = config.ALMA_WEB_URL.replace(/\/+$/, '');
+  const response = await fetch(`${baseUrl}${path}`, {...init, headers:{...machineHeaders,...init.headers}, signal:AbortSignal.timeout(60000)});
   const body = await response.json();
   if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
   return body;
@@ -29,7 +31,7 @@ async function availableMeters(row) {
   return Math.max(0, remoteBalance - (Number(row.meters_printed) - Number(row.meters_synced)));
 }
 async function sync() {
-  if (syncing) return;
+  if (syncing) return {ok:false,error:'Sincronização já está em andamento.'};
   syncing = true;
   try {
     const row = await state();
@@ -48,9 +50,18 @@ async function sync() {
         break;
       }
     }
-    const balance=await remote('/api/machines/balance'); remoteBalance=Number(balance.balanceMeters); serverOnline=true;
-  } catch (error) { serverOnline=false; app.log.warn(`Sincronização: ${error.message}`); }
-  finally { syncing=false; }
+    const balance=await remote('/api/machines/balance');
+    remoteBalance=Number(balance.balanceMeters);
+    serverOnline=true;
+    lastSyncError=null;
+    await pool.query(`UPDATE machine_state SET last_sync_at=now(),updated_at=now() WHERE machine_id=$1`,[config.MACHINE_ID]);
+    return {ok:true,balanceMeters:remoteBalance};
+  } catch (error) {
+    serverOnline=false;
+    lastSyncError=error.message;
+    app.log.warn(`Sincronização: ${error.message}`);
+    return {ok:false,error:error.message};
+  } finally { syncing=false; }
 }
 async function tick() {
   const row=await state();
@@ -74,11 +85,11 @@ app.get('/simulator.css',async(_req,reply)=>reply.type('text/css').send(await re
 app.get('/simulator.js',async(_req,reply)=>reply.type('application/javascript').send(await readFile(join(publicDir,'simulator.js'),'utf8')));
 app.get('/favicon.ico',async(_req,reply)=>reply.code(204).send());
 app.get('/health',async()=>({ok:true,serverOnline,syncing}));
-app.get('/api/simulator/status',async()=>{const row=await state();const {rows:[queue]}=await pool.query(`SELECT count(*)::int count,COALESCE(sum(meters),0) meters FROM meter_sync_queue WHERE machine_id=$1 AND status='pending'`,[config.MACHINE_ID]);return {machineId:config.MACHINE_ID,status:row.status,metersPrinted:Number(row.meters_printed),metersSynced:Number(row.meters_synced),profilesPrinted:row.profiles_printed,projectName:row.project_name,projectFileName:row.project_file_name,profileModel:row.profile_model,profileLengthM:Number(row.profile_length_m),targetMeters:Number(row.target_meters),projectMeters:Number(row.project_meters),speedMPerMin:Number(row.speed_m_per_min),stopReason:row.stop_reason,lastSyncAt:row.last_sync_at,remoteBalanceMeters:remoteBalance,availableMeters:await availableMeters(row),serverOnline,pendingEvents:queue.count,pendingMeters:Number(queue.meters)};});
+app.get('/api/simulator/status',async()=>{const row=await state();const {rows:[queue]}=await pool.query(`SELECT count(*)::int count,COALESCE(sum(meters),0) meters FROM meter_sync_queue WHERE machine_id=$1 AND status='pending'`,[config.MACHINE_ID]);return {machineId:config.MACHINE_ID,status:row.status,metersPrinted:Number(row.meters_printed),metersSynced:Number(row.meters_synced),profilesPrinted:row.profiles_printed,projectName:row.project_name,projectFileName:row.project_file_name,profileModel:row.profile_model,profileLengthM:Number(row.profile_length_m),targetMeters:Number(row.target_meters),projectMeters:Number(row.project_meters),speedMPerMin:Number(row.speed_m_per_min),stopReason:row.stop_reason,lastSyncAt:row.last_sync_at,remoteBalanceMeters:remoteBalance,availableMeters:await availableMeters(row),serverOnline,syncError:lastSyncError,pendingEvents:queue.count,pendingMeters:Number(queue.meters)};});
 app.post('/api/simulator/project',async(req,reply)=>{const parsed=z.object({name:z.string().min(1).max(120),fileName:z.string().max(180).optional(),profileModel:z.enum(['1.5','1.6','1.8']),profileLengthM:z.coerce.number().min(.1).max(30),targetMeters:z.coerce.number().min(.1).max(100000),speedMPerMin:z.coerce.number().min(.1).max(120)}).safeParse(req.body);if(!parsed.success)return reply.code(400).send({error:'Dados do projeto inválidos.'});const b=parsed.data;await pool.query(`UPDATE machine_state SET project_name=$1,project_file_name=$2,profile_model=$3,profile_length_m=$4,target_meters=$5,speed_m_per_min=$6,project_meters=0,profiles_printed=0,status='stopped',stop_reason=null,updated_at=now() WHERE machine_id=$7`,[b.name,b.fileName,b.profileModel,b.profileLengthM,b.targetMeters,b.speedMPerMin,config.MACHINE_ID]);return {ok:true};});
 app.post('/api/simulator/start',async(_req,reply)=>{await sync();const row=await state();if(!row.project_name)return reply.code(409).send({error:'Carregue um projeto antes de iniciar.'});if(!serverOnline)return reply.code(409).send({error:'Servidor web indisponível. Não é seguro iniciar.'});if(await availableMeters(row)<=0)return reply.code(409).send({error:'Sem créditos disponíveis.'});if(Number(row.project_meters)>=Number(row.target_meters))return reply.code(409).send({error:'Projeto já concluído. Carregue outro projeto.'});await pool.query(`UPDATE machine_state SET status='printing',stop_reason=null,updated_at=now() WHERE machine_id=$1`,[config.MACHINE_ID]);return {ok:true};});
 app.post('/api/simulator/stop',async()=>{await pool.query(`UPDATE machine_state SET status='stopped',stop_reason='Parada pelo operador',updated_at=now() WHERE machine_id=$1`,[config.MACHINE_ID]);await sync();return {ok:true};});
-app.post('/api/simulator/sync',async()=>{await sync();return {ok:serverOnline};});
+app.post('/api/simulator/sync',async(_req,reply)=>{const result=await sync();if(!result.ok)return reply.code(502).send({error:`Falha ao consultar o webservice: ${result.error}`});return result;});
 
 await pool.query(`INSERT INTO machine_state(machine_id) VALUES($1) ON CONFLICT DO NOTHING`,[config.MACHINE_ID]);
 await sync(); setInterval(()=>tick().catch(error=>app.log.error(error)),1000).unref(); setInterval(sync,config.SYNC_INTERVAL_MS).unref();
