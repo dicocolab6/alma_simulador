@@ -1,0 +1,6 @@
+{
+  "name": "@alma/machine-agent", "version": "0.1.0", "private": true, "type": "module",
+  "scripts": { "dev": "node --watch src/index.js", "start": "node src/index.js", "db:migrate": "node src/migrate.js", "test": "node --test" },
+  "dependencies": { "dotenv": "^17.2.3", "fastify": "^5.6.2", "pg": "^8.16.3", "zod": "^4.1.12" },
+  "devDependencies": {}
+}
