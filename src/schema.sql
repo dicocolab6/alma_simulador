@@ -28,3 +28,4 @@ CREATE TABLE IF NOT EXISTS meter_sync_queue (
   synced_at timestamptz
 );
 CREATE INDEX IF NOT EXISTS meter_sync_queue_pending_idx ON meter_sync_queue(machine_id, status, created_at);
+ALTER TABLE machine_state ADD COLUMN IF NOT EXISTS integration_print_id uuid;
